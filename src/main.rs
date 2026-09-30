@@ -129,15 +129,28 @@ fn run_file(path: &str, prog_args: &[String]) -> u8 {
     }
     let mut interp = usgl::eval::Interp::new(path);
     interp.cli_args = prog_args.to_vec();
-    let code = match interp.run(&program, true) {
-        Ok(code) => Some(code),
-        Err(e) => {
-            eprintln!("{}", e);
-            Some(1)
+    let code = match finish(interp.run(&program, true)) {
+        Ok(code) => code,
+        Err(code) => {
+            flush_out(&interp);
+            return code;
         }
     };
     flush_out(&interp);
-    code.unwrap_or(1) as u8
+    code as u8
+}
+
+/// Turn a run result into a process exit code. `os.exit(n)` is a clean
+/// termination, not a failure: it carries its own code and prints nothing.
+fn finish(r: usgl::error::RtResult<i32>) -> Result<u8, u8> {
+    match r {
+        Ok(code) => Ok(code as u8),
+        Err(usgl::error::UsglError::Exit(code)) => Err(code as u8),
+        Err(e) => {
+            eprintln!("{}", e);
+            Ok(1)
+        }
+    }
 }
 
 fn compile_file(path: &str) -> u8 {
@@ -188,15 +201,15 @@ fn run_file_vm(path: &str) -> u8 {
     };
     let mut vm = usgl::vm::Vm::new(path);
     vm.interp.cli_args = std::env::args().skip(3).collect();
-    let code = match vm.run(module, &program, true) {
-        Ok(code) => Some(code),
-        Err(e) => {
-            eprintln!("{}", e);
-            Some(1)
+    let code = match finish(vm.run(module, &program, true)) {
+        Ok(code) => code,
+        Err(code) => {
+            flush_out(&vm.interp);
+            return code;
         }
     };
     flush_out(&vm.interp);
-    code.unwrap_or(1) as u8
+    code as u8
 }
 
 /// Run the static type checker; print all errors and return false if any.

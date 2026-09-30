@@ -23,7 +23,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   nested files, and a module's own imports are not visible to its importer.
 - 53 tree-walker/VM parity tests plus 14 module tests, so the bytecode VM and
   the reference interpreter cannot diverge silently.
-- 9 end-to-end CLI tests covering both engines.
+- 11 end-to-end CLI tests covering both engines.
+- `docs/`: getting started, language reference, standard library reference, type
+  checker, CLI reference, bytecode VM, and architecture.
 
 ### Changed
 - Globals are now a single shared `Env` for both engines: compiled code sees
@@ -42,6 +44,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Unknown globals and immutable-assignment errors report the same message on
   both engines.
 - An unknown member of a builtin module now reports one error instead of two.
+- `os.exit(n)` now exits with code `n` instead of always failing with code `1`
+  and printing a spurious `exit(n)` message.
 
 ## [0.2.0-rc.2] - 2026-09-25
 

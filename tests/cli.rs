@@ -16,6 +16,7 @@ fn tmpdir(name: &str) -> PathBuf {
     dir
 }
 
+#[derive(Debug)]
 struct Output {
     stdout: String,
     stderr: String,
@@ -230,4 +231,34 @@ fn help_lists_the_vm_flags() {
     assert!(out.stdout.contains("us run --vm"), "{}", out.stdout);
     assert!(out.stdout.contains("us compile"), "{}", out.stdout);
     assert!(out.stdout.contains("us test --vm"), "{}", out.stdout);
+}
+
+#[test]
+fn os_exit_uses_its_own_code_on_both_engines() {
+    let dir = tmpdir("os-exit");
+    let f = write(
+        &dir,
+        "main.us",
+        "println(\"before\")\nos.exit(3)\nprintln(\"after\")\n",
+    );
+    let path = f.to_string_lossy().into_owned();
+
+    for args in [vec!["run", &path], vec!["run", "--vm", &path]] {
+        let out = run(&args);
+        assert_eq!(out.code, 3, "{args:?} should exit 3, got {out:?}");
+        // Buffered output before the exit is flushed; nothing after it runs.
+        assert_eq!(out.stdout, "before\n", "{args:?}");
+        // A requested exit is a clean termination, not an error message.
+        assert_eq!(out.stderr, "", "{args:?}");
+    }
+}
+
+#[test]
+fn os_exit_zero_succeeds() {
+    let dir = tmpdir("os-exit-zero");
+    let f = write(&dir, "main.us", "os.exit(0)\n");
+    let path = f.to_string_lossy().into_owned();
+    let out = run(&["run", &path]);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.stderr, "", "{out:?}");
 }

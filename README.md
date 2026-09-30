@@ -26,8 +26,22 @@ VM is a second engine that has to match it byte for byte.
 
 ```sh
 cargo build            # builds target/debug/us.exe
-cargo test             # 76 integration tests (lib API, CLI, tree/VM parity)
+cargo test             # 78 integration tests (lib API, CLI, tree/VM parity)
 ```
+
+## Documentation
+
+Full reference documentation lives in [`docs/`](docs/README.md):
+
+| Document | Contents |
+| --- | --- |
+| [Getting started](docs/getting-started.md) | Install, first program, the two engines |
+| [Language reference](docs/language-reference.md) | Syntax, types, control flow, functions, modules |
+| [Standard library](docs/stdlib-reference.md) | Every builtin, plus known gaps |
+| [Type checker](docs/type-checker.md) | What is checked and what is not |
+| [CLI reference](docs/cli-reference.md) | Every `us` subcommand, exit codes, REPL |
+| [Bytecode VM](docs/vm.md) | Compiler, opcode set, module linking, parity rules |
+| [Architecture](docs/architecture.md) | Source layout, design invariants, phase plan |
 
 ## Usage
 
@@ -151,6 +165,7 @@ tests/modules.rs module import/linking parity
 tests/cli.rs    end-to-end CLI tests (both engines)
 examples/     runnable scripts + test suites
 www/          in-browser WASI demo (runs the real us.wasm)
+docs/         reference documentation
 ```
 
 ## CI / release matrix
