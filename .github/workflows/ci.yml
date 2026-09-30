@@ -55,3 +55,6 @@ jobs:
         run: |
           printf 'let n = 6\ntest "six" {\n  assert_eq(n, 6)\n}\nprintln("wasm ok")\n' > /tmp/ok.us
           wasmtime run --dir /tmp target/wasm32-wasip1/release/us.wasm /tmp/ok.us
+      - name: Run the bytecode VM under wasmtime
+        shell: bash
+        run: wasmtime run --dir /tmp target/wasm32-wasip1/release/us.wasm run --vm /tmp/ok.us

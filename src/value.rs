@@ -118,6 +118,9 @@ pub struct Function {
 
 pub enum FuncKind {
     Closure(Rc<ClosureData>),
+    /// A compiled function produced by the Phase 3 bytecode compiler. The
+    /// `CompiledFn` carries its captured upvalues (shared mutable cells).
+    Bytecode(Rc<crate::bytecode::CompiledFn>),
     Builtin(&'static str),
 }
 

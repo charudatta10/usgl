@@ -7,8 +7,13 @@
 //! clearly-wrong programs: unknown names, bad argument types, assignment
 //! to immutable bindings, unknown struct/variant fields, `?` on
 //! non-`Result` values, type mismatches against annotations.
+//!
+//! `import` of a `.us` file is resolved from the importing file's directory
+//! (use [`Checker::with_file`]) and its exports are registered, so members of
+//! an imported module are checked against that file's declarations.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use crate::ast::{self, *};
 use crate::error::UsglError;
@@ -30,6 +35,8 @@ pub enum T {
     Func(Box<FuncSig>),
     Struct(String),
     Enum(String),
+    /// A module imported from a `.us` file, named by its dotted path.
+    Module(String),
     Opt(Box<T>),
     Res(Box<T>),
 }
@@ -50,6 +57,7 @@ impl T {
             T::Func(_) => "function".into(),
             T::Struct(n) => format!("struct `{n}`"),
             T::Enum(n) => format!("enum `{n}`"),
+            T::Module(n) => format!("module `{n}`"),
             T::Opt(_) => "Option".into(),
             T::Res(_) => "Result".into(),
         }
@@ -84,6 +92,11 @@ fn is_module(name: &str) -> bool {
         name,
         "fs" | "json" | "math" | "strings" | "time" | "os" | "process" | "Buffer" | "Bytes"
     )
+}
+
+/// Whether `e` names a module — a builtin one, or a file this program imported.
+fn is_module_base(e: &Expr) -> bool {
+    matches!(e, Expr::Ident(m) if is_module(m))
 }
 
 /// Builtin global + module function signatures.
@@ -231,6 +244,21 @@ pub struct Checker {
     ret_stack: Vec<Option<T>>,
     loop_depth: usize,
     errors: Vec<String>,
+    /// Directory imports resolve against, and the exports of every file module
+    /// seen so far, so `m.f` can be checked against `fn f` in `m.us`.
+    dir: PathBuf,
+    modules: HashMap<String, ModuleExports>,
+    /// Modules currently being loaded, so a cyclic import terminates.
+    loading: HashSet<String>,
+}
+
+/// The public top-level declarations of an imported file.
+#[derive(Debug, Default, Clone)]
+struct ModuleExports {
+    /// `fn` signatures, callable as `m.f(...)`.
+    fns: HashMap<String, FuncSig>,
+    /// Types of every other exported binding (`let`, `var`, `struct`, `enum`).
+    values: HashMap<String, T>,
 }
 
 impl Checker {
@@ -243,7 +271,20 @@ impl Checker {
             ret_stack: Vec::new(),
             loop_depth: 0,
             errors: Vec::new(),
+            dir: PathBuf::new(),
+            modules: HashMap::new(),
+            loading: HashSet::new(),
         }
+    }
+
+    /// A checker that resolves `import` relative to the directory of `file`.
+    pub fn with_file(file: &str) -> Self {
+        let mut c = Self::new();
+        c.dir = std::path::Path::new(file)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        c
     }
 
     pub fn errors(&self) -> &[String] {
@@ -355,6 +396,129 @@ impl Checker {
     }
 
     // ---------------- statements ----------------
+
+    /// Resolve `import` to a `.us` file next to the importing source and record
+    /// what it exports. `spec` is the path relative to that directory and `name`
+    /// the canonical dotted name the binding is typed as. A module that cannot
+    /// be read is not a type error: the interpreter reports it with a proper
+    /// message when the program runs, so the checker just leaves the binding
+    /// dynamic.
+    fn load_module(&mut self, spec: &str, name: &str) {
+        let full = name.to_string();
+        if self.modules.contains_key(&full) || !self.loading.insert(full.clone()) {
+            return;
+        }
+        let path = self.dir.join(spec).with_extension("us");
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            self.loading.remove(&full);
+            return;
+        };
+        let Ok(program) = crate::parser::parse(&source, &path.to_string_lossy()) else {
+            self.loading.remove(&full);
+            return;
+        };
+        // Imports inside the module resolve against the module's own directory,
+        // and any error there belongs to that file, not to this one.
+        let outer_dir = std::mem::replace(
+            &mut self.dir,
+            path.parent().unwrap_or(Path::new("")).to_path_buf(),
+        );
+        let outer_errors = std::mem::take(&mut self.errors);
+        let exports = self.collect_exports(&program);
+        self.errors = outer_errors;
+        self.dir = outer_dir;
+        self.modules.insert(full, exports);
+    }
+
+    /// Top-level declarations of a module file: `fn` signatures become
+    /// callable, everything else an ordinary value type.
+    fn collect_exports(&mut self, program: &Program) -> ModuleExports {
+        let mut exports = ModuleExports::default();
+        for stmt in &program.stmts {
+            match &stmt.kind {
+                StmtKind::Fn {
+                    name, params, ret, ..
+                } => {
+                    exports.fns.insert(
+                        name.clone(),
+                        FuncSig::fixed(
+                            params
+                                .iter()
+                                .map(|p| p.ty.as_ref().map(resolve_type).unwrap_or(T::Any))
+                                .collect(),
+                            ret.as_ref().map(resolve_type).unwrap_or(T::Any),
+                        ),
+                    );
+                }
+                StmtKind::Let { name, .. } => {
+                    exports
+                        .values
+                        .insert(name.clone(), self.binding_type(program, name));
+                }
+                StmtKind::Struct { name, fields } => {
+                    for (n, t) in fields {
+                        self.structs
+                            .entry(name.clone())
+                            .or_default()
+                            .push((n.clone(), resolve_type(t)));
+                    }
+                    exports.values.insert(name.clone(), T::Struct(name.clone()));
+                }
+                StmtKind::Enum { name, variants } => {
+                    self.enums.entry(name.clone()).or_default().extend(
+                        variants
+                            .iter()
+                            .map(|(n, t)| (n.clone(), t.as_ref().map(resolve_type))),
+                    );
+                    exports.values.insert(name.clone(), T::Enum(name.clone()));
+                }
+                // A module's own imports are not re-exported, but they are loaded
+                // so calls to them inside the module can still be resolved.
+                StmtKind::Import(parts) => {
+                    self.load_module(&parts.join("/"), &parts.join("."));
+                }
+                _ => {}
+            }
+        }
+        exports
+    }
+
+    /// Type of a top-level `let` binding, from its annotation if it has one and
+    /// `any` otherwise.
+    fn binding_type(&self, program: &Program, name: &str) -> T {
+        for stmt in &program.stmts {
+            let StmtKind::Let {
+                name: n, ty, value, ..
+            } = &stmt.kind
+            else {
+                continue;
+            };
+            if n != name {
+                continue;
+            }
+            if let Some(t) = ty.as_ref() {
+                return resolve_type(t);
+            }
+            return self.const_type(value);
+        }
+        T::Any
+    }
+
+    /// Literal-ish types, so a module constant like `let K = 11` is an `int`.
+    fn const_type(&self, e: &Expr) -> T {
+        match e {
+            Expr::Int(_) => T::Int,
+            Expr::Float(_) => T::Float,
+            Expr::Str(_) => T::Str,
+            Expr::Char(_) => T::Char,
+            Expr::Bool(_) => T::Bool,
+            Expr::Array(items) => T::Array(Box::new(
+                items.first().map(|e| self.const_type(e)).unwrap_or(T::Any),
+            )),
+            Expr::Map(_) => T::Map,
+            _ => T::Any,
+        }
+    }
 
     fn check_stmt(&mut self, s: &Stmt) {
         match &s.kind {
@@ -501,7 +665,13 @@ impl Checker {
                 }
                 self.pop();
             }
-            StmtKind::Struct { .. } | StmtKind::Enum { .. } | StmtKind::Import(_) => {}
+            StmtKind::Struct { .. } | StmtKind::Enum { .. } => {}
+            StmtKind::Import(parts) => {
+                let bind = parts.last().cloned().unwrap_or_default();
+                let t = T::Module(parts.join("."));
+                self.load_module(&parts.join("/"), &parts.join("."));
+                self.define_global(&bind, t, false);
+            }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loop_depth == 0 {
                     self.err(format!(
@@ -675,6 +845,19 @@ impl Checker {
                             Any
                         }
                     },
+                    Expr::Member { base, name } => {
+                        let bt = if is_module_base(base) {
+                            Module(String::new())
+                        } else {
+                            self.check_expr(base)
+                        };
+                        let _ = self.check_expr(value);
+                        if matches!(bt, Module(_)) {
+                            self.err(format!("cannot assign to member of `module` (`{name}`)"));
+                            return Any;
+                        }
+                        self.member_prop(&bt, name)
+                    }
                     _ => {
                         let _ = self.check_expr(target);
                         self.check_expr(value)
@@ -683,10 +866,11 @@ impl Checker {
             }
             Expr::Call { callee, args, .. } => self.check_call(callee, args),
             Expr::Member { base, name } => {
-                if let Expr::Ident(m) = &**base {
-                    if is_module(m) {
-                        return self.module_prop(m, name);
+                if let Some(module) = self.module_base(base) {
+                    if is_module(&module) {
+                        return self.module_prop(&module, name);
                     }
+                    return self.user_module_prop(&module, name);
                 }
                 let bt = self.check_expr(base);
                 self.member_prop(&bt, name)
@@ -900,22 +1084,20 @@ impl Checker {
         use T::*;
         match callee {
             Expr::Member { base, name } => {
-                if let Expr::Ident(m) = &**base {
-                    if is_module(m) {
-                        let full = format!("{m}.{name}");
+                if let Some(module) = self.module_base(base) {
+                    if is_module(&module) {
+                        let full = format!("{module}.{name}");
                         if let Some(sig) = builtin_sig(&full) {
                             return self.apply_sig(&full, &sig, args);
                         }
-                        // Unknown module member.
-                        if builtin_sig(&full).is_none() {
-                            for a in args {
-                                let _ = self.check_expr(&a.value);
-                            }
-                            let _ = self.member_prop(&Any, name);
-                            self.err(format!("module `{m}` has no member `{name}`"));
-                            return Any;
+                        // Unknown member of a builtin module.
+                        for a in args {
+                            let _ = self.check_expr(&a.value);
                         }
+                        self.err(format!("module `{module}` has no member `{name}`"));
+                        return Any;
                     }
+                    return self.user_module_call(&module, name, args);
                 }
                 let bt = self.check_expr(base);
                 self.check_method_call(&bt, name, args)
@@ -1095,6 +1277,54 @@ impl Checker {
             ("Buffer", _) | ("Bytes", _) => Any,
             (_, _) => Any,
         }
+    }
+
+    /// Type of `name` in an imported `.us` module. A member the module does not
+    /// export is a type error; one it exports only dynamically stays `Any`.
+    /// The module that a member-access base names, or `None` when the base is an
+    /// ordinary binding. An import's binding carries the module's canonical
+    /// dotted name (`import geo.area` binds `area` as the module `geo.area`).
+    fn module_base(&self, e: &Expr) -> Option<String> {
+        let Expr::Ident(m) = e else { return None };
+        if is_module(m) {
+            return Some(m.clone());
+        }
+        match self.lookup(m) {
+            Some(T::Module(name)) => Some(name),
+            _ => None,
+        }
+    }
+
+    fn user_module_prop(&mut self, module: &str, name: &str) -> T {
+        let Some(exports) = self.modules.get(module) else {
+            // The file could not be read; the interpreter reports that at run
+            // time, so do not pile a second, less useful error on top.
+            return T::Any;
+        };
+        if let Some(sig) = exports.fns.get(name) {
+            return T::Func(Box::new(sig.clone()));
+        }
+        if let Some(t) = exports.values.get(name) {
+            return t.clone();
+        }
+        self.err(format!("module `{module}` has no member `{name}`"));
+        T::Any
+    }
+
+    /// Check a call `m.f(...)` against the signature `f` declares in `m.us`.
+    fn user_module_call(&mut self, module: &str, name: &str, args: &[ast::Arg]) -> T {
+        let sig = self
+            .modules
+            .get(module)
+            .and_then(|e| e.fns.get(name))
+            .cloned();
+        let Some(sig) = sig else {
+            for a in args {
+                let _ = self.check_expr(&a.value);
+            }
+            return self.user_module_prop(module, name);
+        };
+        self.apply_sig(&format!("{module}.{name}"), &sig, args)
     }
 
     fn member_prop(&mut self, base: &T, name: &str) -> T {

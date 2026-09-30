@@ -1,6 +1,8 @@
 pub mod ast;
 pub mod builtins;
+pub mod bytecode;
 pub mod check;
+pub mod compile;
 pub mod env;
 pub mod error;
 pub mod eval;
@@ -10,6 +12,7 @@ pub mod parser;
 pub mod repl;
 pub mod token;
 pub mod value;
+pub mod vm;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -48,10 +51,49 @@ fn run_in(interp: &mut Interp, source: &str, file: &str, run_main: bool) -> RtRe
     interp.run(&program, run_main)
 }
 
+/// Parse + compile `source` into a bytecode `Module` for the Phase 3 VM.
+pub fn compile_source(source: &str, file: &str) -> RtResult<compile::Module> {
+    let program = parse_source(source, file)?;
+    compile::compile_program(&program)
+}
+
+/// Disassemble the bytecode produced for `source`, for `us compile`.
+pub fn disassemble_source(source: &str, file: &str) -> RtResult<String> {
+    let module = compile_source(source, file)?;
+    Ok(module
+        .funcs
+        .iter()
+        .map(|f| bytecode::disassemble(&f.chunk))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Parse + compile + run `source` on the bytecode VM. Returns a process exit
+/// code (0 = ok, 1 = runtime error).
+pub fn run_source_bytecode(source: &str, file: &str) -> RtResult<i32> {
+    let program = parse_source(source, file)?;
+    let module = compile::compile_program(&program)?;
+    let mut vm = vm::Vm::new(file);
+    vm.run(module, &program, true)
+}
+
+/// Like `run_source_bytecode` but sends `println!` output to a caller-owned
+/// buffer, so VM and tree-walking output can be compared.
+pub fn run_source_bytecode_with_output(
+    source: &str,
+    file: &str,
+    out: Rc<RefCell<Vec<u8>>>,
+) -> RtResult<i32> {
+    let program = parse_source(source, file)?;
+    let module = compile::compile_program(&program)?;
+    let mut vm = vm::with_out(file, out);
+    vm.run(module, &program, true)
+}
+
 /// Syntax- and type-check only.
 pub fn check_source(source: &str, file: &str) -> RtResult<usize> {
     let program = parse_source(source, file)?;
-    let errors = check::Checker::new().check(&program);
+    let errors = check::Checker::with_file(file).check(&program);
     if errors.is_empty() {
         Ok(program.stmts.len())
     } else {
@@ -62,7 +104,7 @@ pub fn check_source(source: &str, file: &str) -> RtResult<usize> {
 /// Parse and static type-check, returning the collected errors (empty = ok).
 pub fn typecheck_source(source: &str, file: &str) -> RtResult<Vec<String>> {
     let program = parse_source(source, file)?;
-    Ok(check::Checker::new().check(&program))
+    Ok(check::Checker::with_file(file).check(&program))
 }
 
 /// Parse and print the canonical USGL formatting for `source`.

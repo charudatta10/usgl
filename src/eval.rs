@@ -65,6 +65,15 @@ pub struct Interp {
     pub out: Rc<RefCell<Vec<u8>>>,
     pub modules: HashMap<String, Rc<Env>>,
     pub cli_args: Vec<String>,
+    /// Set while a compiled module is running on the bytecode VM, so that
+    /// tree-walking callables (a `map` builtin receiving a compiled closure,
+    /// for instance) can execute compiled functions.
+    pub vm_module: RefCell<Option<Rc<crate::compile::Module>>>,
+    /// Compiled modules kept alive by the scope they were loaded into, keyed
+    /// by that scope's address. A function's module back-pointer is a `Weak`,
+    /// so the owning VM must outlive its functions; this registry does that for
+    /// modules, whose VM is gone once the import returns.
+    vm_modules: Rc<RefCell<HashMap<usize, Rc<crate::compile::Module>>>>,
 }
 
 impl Interp {
@@ -80,9 +89,39 @@ impl Interp {
             out,
             modules: HashMap::new(),
             cli_args: Vec::new(),
+            vm_module: RefCell::new(None),
+            vm_modules: Rc::new(RefCell::new(HashMap::new())),
         };
         crate::builtins::install(&global, &mut interp);
         interp
+    }
+
+    /// Keep `module` alive for as long as `scope` is reachable.
+    pub fn retain_module(&self, scope: &Rc<Env>, module: Rc<crate::compile::Module>) {
+        self.vm_modules
+            .borrow_mut()
+            .insert(Rc::as_ptr(scope) as usize, module);
+    }
+
+    /// A child interpreter that shares this one's output buffer, module
+    /// registry and compiled module. Its global scope is nested inside this
+    /// one's, so user globals stay visible to compiled functions that the
+    /// tree-walking side calls back into.
+    pub fn fork(&self) -> Interp {
+        self.fork_named("<fn>")
+    }
+
+    /// Like `fork`, but names the new scope (used for module files).
+    pub fn fork_named(&self, name: &str) -> Interp {
+        Interp {
+            global: Env::new(Some(self.global.clone()), Some(name.to_string())),
+            file: self.file.clone(),
+            out: self.out.clone(),
+            modules: self.modules.clone(),
+            cli_args: self.cli_args.clone(),
+            vm_module: RefCell::new(self.vm_module.borrow().clone()),
+            vm_modules: self.vm_modules.clone(),
+        }
     }
 
     pub fn drain_out(&self) -> Vec<u8> {
@@ -298,11 +337,7 @@ impl Interp {
     fn closure_from_decl(&self, s: &Stmt, env: &Rc<Env>) -> EResult<Rc<Function>> {
         match &s.kind {
             StmtKind::Fn {
-                name,
-                params,
-                body,
-                is_async: _,
-                ..
+                name, params, body, ..
             } => {
                 let data = Rc::new(ClosureData {
                     params: params.clone(),
@@ -319,7 +354,7 @@ impl Interp {
         }
     }
 
-    fn iter_values(&self, v: Value) -> EResult<Vec<Value>> {
+    pub(crate) fn iter_values(&self, v: Value) -> EResult<Vec<Value>> {
         match v {
             Value::Array(a) => Ok(a.borrow().clone()),
             Value::Str(s) => Ok(s
@@ -362,7 +397,9 @@ impl Interp {
                 .map_err(|e| rt_err(format!("cannot read module `{}`: {}", full, e)))?;
             let program =
                 crate::parser::parse(&source, &path.to_string_lossy()).map_err(Abort::Err)?;
-            let root = Env::new(None, Some(full.clone()));
+            // The module scope sits inside the global one, so module files can
+            // use the builtins but do not inherit the importer's locals.
+            let root = Env::new(Some(self.global.clone()), Some(full.clone()));
             self.modules.insert(full.clone(), root.clone());
             let prev_file = self.file.clone();
             self.file = path.to_string_lossy().to_string();
@@ -738,6 +775,18 @@ impl Interp {
                     crate::builtins::call_builtin(name, self, args).map_err(Abort::Err)
                 }
                 FuncKind::Closure(c) => self.call_closure(f, c, args),
+                FuncKind::Bytecode(cf) => {
+                    // A compiled function invoked from tree-walking code (a
+                    // `map` builtin receiving a compiled closure): run it on a
+                    // forked interpreter that shares this one's globals.
+                    let module = self.vm_module.borrow().clone();
+                    match module {
+                        Some(m) => crate::vm::run_detached(self, &m, cf.clone(), args),
+                        None => Err(rt_err(
+                            "cannot call a bytecode function from the tree-walking interpreter",
+                        )),
+                    }
+                }
             },
             Value::Module(m) => {
                 if args.is_empty() {
@@ -813,7 +862,7 @@ impl Interp {
         }
     }
 
-    fn read_member(&mut self, base: Value, name: &str) -> EResult<Value> {
+    pub(crate) fn read_member(&mut self, base: Value, name: &str) -> EResult<Value> {
         match &base {
             Value::Module(m) => m
                 .get(name)
@@ -932,7 +981,7 @@ impl Interp {
         }
     }
 
-    fn index_value(&mut self, base: Value, index: Value) -> EResult<Value> {
+    pub(crate) fn index_value(&mut self, base: Value, index: Value) -> EResult<Value> {
         match &base {
             Value::Array(a) => {
                 let i = as_int(&index)?;
@@ -985,7 +1034,7 @@ impl Interp {
 
 // ---------- pattern matching ----------
 
-fn try_match(pat: &Pattern, value: &Value) -> Option<Vec<(String, Value)>> {
+pub(crate) fn try_match(pat: &Pattern, value: &Value) -> Option<Vec<(String, Value)>> {
     match pat {
         Pattern::Wild => Some(Vec::new()),
         Pattern::Lit(l) => {

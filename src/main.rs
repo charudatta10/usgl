@@ -6,8 +6,11 @@ USGL — Universal Systems & Glue Language (interpreter + static type checker)
 Usage:
   us <file.us> [args...]      run a program
   us run <file.us> [args...]  run a program (same as above)
+  us run --vm <file.us>       run a program on the bytecode VM
+  us compile <file.us>        compile to bytecode and disassemble
   us repl                     start the interactive REPL
   us test [files...]          run `test` blocks (default: all *.us in cwd)
+  us test --vm [files...]     run `test` blocks on the bytecode VM
   us check <file.us>          syntax- + type-check without running
   us fmt [-w] <file.us>       print canonical formatting (_w_ = write back)
   us version | --version      print version
@@ -28,7 +31,13 @@ fn main() -> ExitCode {
             let _ = usgl::repl::repl();
             ExitCode::SUCCESS
         }
-        "test" | "tests" => ExitCode::from(run_tests(rest)),
+        "test" | "tests" => {
+            if rest.first().map(String::as_str) == Some("--vm") {
+                ExitCode::from(run_tests(&rest[1..], true))
+            } else {
+                ExitCode::from(run_tests(rest, false))
+            }
+        }
         "check" | "parse" | "lint" => match rest.first() {
             Some(path) => ExitCode::from(check(path)),
             None => {
@@ -56,10 +65,29 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "run" => match rest.first() {
-            Some(path) => ExitCode::from(run_file(path, &rest[1..])),
+        "run" => {
+            if rest.first().map(String::as_str) == Some("--vm") {
+                match rest.get(1) {
+                    Some(path) => ExitCode::from(run_file_vm(path)),
+                    None => {
+                        eprintln!("usage: us run --vm <file.us>");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match rest.first() {
+                    Some(path) => ExitCode::from(run_file(path, &rest[1..])),
+                    None => {
+                        eprintln!("usage: us run <file.us> [args...]");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+        }
+        "compile" => match rest.first() {
+            Some(path) => ExitCode::from(compile_file(path)),
             None => {
-                eprintln!("usage: us run <file.us> [args...]");
+                eprintln!("usage: us compile <file.us>");
                 ExitCode::from(1)
             }
         },
@@ -112,9 +140,68 @@ fn run_file(path: &str, prog_args: &[String]) -> u8 {
     code.unwrap_or(1) as u8
 }
 
+fn compile_file(path: &str) -> u8 {
+    let source = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read `{}`: {}", path, e);
+            return 1;
+        }
+    };
+    match usgl::disassemble_source(&source, path) {
+        Ok(dis) => {
+            print!("{}", dis);
+            0
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            1
+        }
+    }
+}
+
+/// Run a file on the Phase 3 bytecode VM.
+fn run_file_vm(path: &str) -> u8 {
+    let source = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read `{}`: {}", path, e);
+            return 1;
+        }
+    };
+    let program = match usgl::parser::parse(&source, path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    if !typecheck_gate(&program, path) {
+        return 1;
+    }
+    let module = match usgl::compile::compile_program(&program) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let mut vm = usgl::vm::Vm::new(path);
+    vm.interp.cli_args = std::env::args().skip(3).collect();
+    let code = match vm.run(module, &program, true) {
+        Ok(code) => Some(code),
+        Err(e) => {
+            eprintln!("{}", e);
+            Some(1)
+        }
+    };
+    flush_out(&vm.interp);
+    code.unwrap_or(1) as u8
+}
+
 /// Run the static type checker; print all errors and return false if any.
 fn typecheck_gate(program: &usgl::ast::Program, path: &str) -> bool {
-    let errors = usgl::check::Checker::new().check(program);
+    let errors = usgl::check::Checker::with_file(path).check(program);
     if errors.is_empty() {
         true
     } else {
@@ -186,7 +273,7 @@ fn fmt_file(path: &str, write_back: bool) -> u8 {
     }
 }
 
-fn run_tests(files: &[String]) -> u8 {
+fn run_tests(files: &[String], use_vm: bool) -> u8 {
     let paths: Vec<String> = if files.is_empty() {
         match std::fs::read_dir(".") {
             Ok(entries) => entries
@@ -212,7 +299,11 @@ fn run_tests(files: &[String]) -> u8 {
     let mut total_fail = 0usize;
     let mut exit = 0u8;
     for path in &paths {
-        let (p, f) = run_test_file(path);
+        let (p, f) = if use_vm {
+            run_test_file_vm(path)
+        } else {
+            run_test_file(path)
+        };
         total_pass += p;
         total_fail += f;
         if f > 0 {
@@ -261,6 +352,9 @@ fn run_test_file(path: &str) -> (usize, usize) {
         eprintln!("{}: setup error: {}", path, usgl::abort_message(&a));
         return (0, tests.len());
     }
+    // Program output is buffered, so it has to reach the terminal before the
+    // per-block `ok`/`FAIL` lines to keep both engines reporting in one order.
+    flush_out(&interp);
 
     let mut pass = 0usize;
     let mut fail = 0usize;
@@ -270,19 +364,89 @@ fn run_test_file(path: &str) -> (usize, usize) {
             stmts: body.clone(),
             eof_comments: Vec::new(),
         };
-        match interp.exec_in_env(&tp, &env) {
+        let outcome = interp
+            .exec_in_env(&tp, &env)
+            .map_err(|a| usgl::abort_message(&a));
+        flush_out(&interp);
+        match outcome {
             Ok(_) => {
                 pass += 1;
                 println!("  ok  {} {}", "  ".repeat(*depth), name);
             }
-            Err(a) => {
+            Err(message) => {
                 fail += 1;
                 println!("  FAIL {} {}", "  ".repeat(*depth), name);
-                eprintln!("       {}", usgl::abort_message(&a));
+                eprintln!("       {}", message);
             }
         }
     }
-    flush_out(&interp);
+    println!("{path}: {} passed, {} failed", pass, fail);
+    (pass, fail)
+}
+
+/// `us test --vm`: same reporting, but the blocks are compiled and executed on
+/// the bytecode VM instead of the tree walker.
+fn run_test_file_vm(path: &str) -> (usize, usize) {
+    let source = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read `{}`: {}", path, e);
+            return (0, 1);
+        }
+    };
+    let program = match usgl::parser::parse(&source, path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", e);
+            return (0, 1);
+        }
+    };
+    if !typecheck_gate(&program, path) {
+        return (0, 1);
+    }
+    let tests = usgl::ast::collect_tests(&program);
+    if tests.is_empty() {
+        return (0, 0);
+    }
+    let module = match usgl::compile::compile_program(&program) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{}", e);
+            return (0, 1);
+        }
+    };
+    let mut vm = usgl::vm::Vm::new(path);
+    // Run the top-level code so tests can call the file's functions and use
+    // whatever globals it set up. `fn main` is not part of a test run.
+    if let Err(e) = vm.run(module, &program, false) {
+        eprintln!("{}: setup error: {}", path, e);
+        flush_out(&vm.interp);
+        return (0, tests.len());
+    }
+    flush_out(&vm.interp);
+
+    let mut pass = 0usize;
+    let mut fail = 0usize;
+    for (name, body, depth) in &tests {
+        let tp = usgl::ast::Program {
+            stmts: body.clone(),
+            eof_comments: Vec::new(),
+        };
+        let outcome = usgl::vm::run_test_block(&vm.interp, &tp).map_err(|e| e.to_string());
+        flush_out(&vm.interp);
+        match outcome {
+            Ok(()) => {
+                pass += 1;
+                println!("  ok  {} {}", "  ".repeat(*depth), name);
+            }
+            Err(message) => {
+                fail += 1;
+                println!("  FAIL {} {}", "  ".repeat(*depth), name);
+                eprintln!("       {}", message);
+            }
+        }
+    }
+    flush_out(&vm.interp);
     println!("{path}: {} passed, {} failed", pass, fail);
     (pass, fail)
 }

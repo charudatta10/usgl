@@ -1,10 +1,10 @@
 # USGL — Universal Systems & Glue Language
 
 A from-scratch implementation of the USGL language described in
-[`rfc.md`](rfc.md). This repository is **Phase 2**: a dependency-free
-interpreter written in Rust with static type checking, a `us` command-line
-interface, CI-tested and cross-released for Linux, macOS, Windows, Android,
-iOS, and the web (WASM).
+[`rfc.md`](rfc.md). This repository is **Phase 3**: a dependency-free
+interpreter written in Rust with static type checking, a bytecode compiler and
+stack VM, a `us` command-line interface, CI-tested and cross-released for
+Linux, macOS, Windows, Android, iOS, and the web (WASM).
 
 > No external crates. Only the standard library is used.
 
@@ -12,16 +12,21 @@ iOS, and the web (WASM).
 [![Release](https://github.com/chaito10/usgl/actions/workflows/release.yml/badge.svg)](https://github.com/chaito10/usgl/actions/workflows/release.yml)
 
 ```
-┌──────────────┐   lexer    ┌─────────┐   parser   ┌──────┐   eval    ┌──────────┐
-│  .us source  │ ────────►  │ Tokens  │ ────────►  │ AST  │ ──────►  │  Values  │
-└──────────────┘            └─────────┘            └──────┘           └──────────┘
+┌──────────────┐   lexer    ┌─────────┐   parser   ┌──────┐   ┌──────────┐
+│  .us source  │ ────────►  │ Tokens  │ ────────►  │ AST  │ ─►│ bytecode │
+└──────────────┘            └─────────┘            └──────┘   └────┬─────┘
+                                    │                           │  VM
+                                    └──────── eval ─────────────┴──► Values
 ```
+
+The tree-walking interpreter stays the reference implementation; the bytecode
+VM is a second engine that has to match it byte for byte.
 
 ## Build & test
 
 ```sh
 cargo build            # builds target/debug/us.exe
-cargo test             # 26+ integration tests (lib API)
+cargo test             # 76 integration tests (lib API, CLI, tree/VM parity)
 ```
 
 ## Usage
@@ -29,8 +34,11 @@ cargo test             # 26+ integration tests (lib API)
 ```sh
 us examples/smoke.us          # run a script
 us run examples/tests.us      # run a script (same as above)
+us run --vm examples/smoke.us # run a script on the bytecode VM
+us compile examples/smoke.us  # compile to bytecode and disassemble
 us repl                       # interactive REPL
-us test [FILE]                # run `test "name" { ... }` blocks (`.us` in cwd if omitted)
+us test [FILE]                # run `test "name" { ... }` blocks (.us in cwd if omitted)
+us test --vm [FILE]           # run `test` blocks on the bytecode VM
 us check FILE                 # syntax-check only
 us fmt FILE                   # pretty-print to stdout
 us fmt -w FILE                # rewrite the file in place
@@ -41,7 +49,31 @@ us help
 Exit code is `0` on success; a failed assertion or an unhandled error exits
 non-zero.
 
-## What works today (Phase 2)
+## Bytecode VM
+
+Phase 3 adds a stack-based bytecode compiler (`src/compile.rs`) and VM
+(`src/vm.rs`). Both engines share the same `Env` for globals, so builtins,
+script-level `var`s, and closures passed into `map`/`filter` behave the same
+either way. Imported `.us` files are compiled too, including nested imports
+and cross-module calls.
+
+`us compile` prints the disassembly:
+
+```
+$ us compile hello.us          # hello.us: println("hi")
+== <script> ==
+   0  get_global    println
+   1  push_const    hi
+   2  call          argc=1 [_]
+   3  pop
+```
+
+`us run --vm` and `us test --vm` select the VM; without those flags the
+tree walker runs. Every snippet in the test suite is asserted to produce
+identical output, exit code, and error messages on both engines, so semantics
+cannot drift between them silently.
+
+## What works today (Phase 3)
 
 | Area | Status | Notes |
 | --- | --- | --- |
@@ -62,11 +94,12 @@ non-zero.
 | fs module | yes | `read`, `write`, `append`, `exists`, `list`, `directories`, `glob`, `mkdir`, `remove` |
 | process module | yes | `process.run`, captured stdout/stderr/status |
 | os / time / math / Bytes / Buffer | partial | `os.args`, `time.now`, `math.*` unhappy when mixed types |
-| `import` | yes | relative `.us` files resolved from the importing file's directory |
+| `import` | yes | relative `.us` files resolved from the importing file's directory; dotted paths (`import geo.area`) reach nested files |
 | `test "name" { }` blocks | yes | `us test` runs them and reports pass/fail |
+| Bytecode compiler + VM | yes | `us run --vm`, `us compile`, `us test --vm`; matches the tree walker |
 | REPL | yes | multi-line input, `:clear`, `:reset`, prints `=> value` |
 | `us fmt` | yes | canonical formatting; idempotent |
-| Type checking | yes | Phase 2 validator (`us check`; hard gate for `us run` / `us test`) |
+| Type checking | yes | `us check`; hard gate for `us run` / `us test`. Resolves imports, so module calls are checked against their declared signatures |
 | Concurrency / channels / async | no | parsed/awaited as placeholders where possible |
 | FFI / extern | no | reserved |
 
@@ -87,7 +120,8 @@ test "fibonacci" {
 ```
 
 `us test` runs every `test` block in an isolated scope, reporting
-`ok`/`FAIL` per suite. `assert_eq` aborts the suite on mismatch.
+`ok`/`FAIL` per suite. `assert_eq` aborts the suite on mismatch. `us test --vm`
+runs the same blocks on the bytecode VM and reports identically.
 
 ## Project layout
 
@@ -99,8 +133,11 @@ src/
   lexer.rs     tokenization (newline-significant)
   parser.rs    recursive-descent → AST
   ast.rs       AST + typed params/fields/variants
-  check.rs     Phase 2 static type checker
+  check.rs     static type checker
   eval.rs      tree-walking interpreter, closures, control flow
+  bytecode.rs  Op set, Chunk, CompiledFn
+  compile.rs   AST → bytecode (jumps, closures, match patterns)
+  vm.rs        stack VM; shares Env/builtins with the tree walker
   value.rs     Value, Function, TypeInfo, ordering, equality
   env.rs       scope chain (modules are envs too)
   builtins*.rs stdlib modules (json, fs, time, os, process, math, strings)
@@ -109,7 +146,9 @@ src/
   token.rs     token kinds + spans
   error.rs     TargetResult<_, UsglError> spans
   main.rs      `us` CLI
-tests/usgl.rs  integration tests (lib API)
+tests/usgl.rs  integration tests (lib API + tree-walker/VM parity)
+tests/modules.rs module import/linking parity
+tests/cli.rs    end-to-end CLI tests (both engines)
 examples/     runnable scripts + test suites
 www/          in-browser WASI demo (runs the real us.wasm)
 ```
@@ -117,7 +156,8 @@ www/          in-browser WASI demo (runs the real us.wasm)
 ## CI / release matrix
 
 `.github/workflows/ci.yml` runs on every push/PR: `cargo fmt --check`, a release
-test suite on ubuntu/windows/macos, and a WASI build smoked under `wasmtime`.
+test suite on ubuntu/windows/macos, and a WASI build smoked under `wasmtime` on
+both the interpreter and the bytecode VM.
 
 `.github/workflows/release.yml` builds every target below and publishes them to a
 GitHub Release when a `v*` tag is pushed (or on `workflow_dispatch`):
@@ -151,7 +191,8 @@ Or run the wasm headlessly:
 bash$ wasmtime run us.wasm my_script.us
 ```
 
-## Phase 3 (planned)
+## Remaining roadmap
 
-A bytecode compiler or WASM backend (type-annotated IR → native/wasm),
-marks/threads, FFI/extern wiring, and a linker for multi-file projects.
+Marks/threads, FFI/extern wiring, and a project-level linker for multi-file
+builds. The bytecode VM already compiles multi-file programs by following
+`import` at run time.

@@ -3,6 +3,46 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.3.0] - 2026-09-29
+
+### Added
+- Phase 3 bytecode compiler and stack VM (`src/bytecode.rs`, `src/compile.rs`,
+  `src/vm.rs`): a register-free stack machine with upvalue closures, jump
+  patching for `if`/`while`/`for`/`loop`, `?` unwrapping, pattern matching, and
+  a disassembler.
+- `us run --vm <file.us>` runs a program on the VM; `us compile <file.us>`
+  compiles to bytecode and prints the disassembly.
+- `us test --vm [files...]` runs `test` blocks on the VM. Both engines report
+  identical pass/fail lines, counts and exit codes.
+- `compile_source`, `disassemble_source`, `run_source_bytecode` and
+  `run_source_bytecode_with_output` lib APIs.
+- Imported `.us` files are compiled and executed by the VM, including nested
+  imports, module-level constants, and cross-module function calls.
+- The type checker resolves `import`ed files, so calls into a module are checked
+  against the signatures it declares. Dotted paths (`import geo.area`) resolve to
+  nested files, and a module's own imports are not visible to its importer.
+- 53 tree-walker/VM parity tests plus 14 module tests, so the bytecode VM and
+  the reference interpreter cannot diverge silently.
+- 9 end-to-end CLI tests covering both engines.
+
+### Changed
+- Globals are now a single shared `Env` for both engines: compiled code sees
+  builtins, mutates script globals, and hands closures to `map`/`filter` that
+  the tree walker can call. Module files are a child scope of the global
+  environment, so they see builtins and script globals without leaking their
+  own bindings back to the importer.
+- Loop compilation fixed for `continue` in `for` bodies (it now reaches the
+  increment) and for a failing `while`/`for` condition (which no longer leaks
+  stack slots).
+
+### Fixed
+- A compiled function's return value no longer leaks into the caller when the
+  script chunk ends, so detached calls (a `map` builtin receiving a compiled
+  closure) return the right value.
+- Unknown globals and immutable-assignment errors report the same message on
+  both engines.
+- An unknown member of a builtin module now reports one error instead of two.
+
 ## [0.2.0-rc.2] - 2026-09-25
 
 ### Added
