@@ -3,6 +3,17 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Changed
+- RFC revision 0.2. §69 is now the single canonical phase definition; the three
+  conflicting phase schemes (§35, §69, repository numbering) are reconciled,
+  and the repository's bytecode-VM step is registered as Phase 3. Added per-phase
+  completion criteria, `us build` vs `us run` semantics and `us.lock` (§16),
+  concrete behaviour for every reserved CLI command (§33), `extern` binding
+  rules (§30), a JavaScript marshalling ABI table (§27), and normative
+  `os.exit(n)` semantics (§32).
+
 ## [0.3.0] - 2026-09-29
 
 ### Added

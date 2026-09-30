@@ -125,14 +125,22 @@ engines.
 
 ## Project phases
 
-The phase numbering used by the repository and the RFC do not line up. What is
-actually implemented:
+As of RFC revision 0.2, [`rfc.md`](../rfc.md) §69 is the single canonical phase
+definition. The RFC previously carried three inconsistent phase schemes (§35,
+§69, and the repository's own numbering); all three are now reconciled into
+§69, with the repository's bytecode-VM step registered as an explicit phase
+because it is not part of the original six-phase plan.
 
 | Phase | Content | State |
 | --- | --- | --- |
+| 0 | Specification | in progress |
 | 1 | Interpreter MVP — lexer, parser, AST, tree-walking evaluator, REPL, formatter, `test` blocks, CLI, stdlib | done |
 | 2 | Static type checker, `us check`, hard gate on `us run` / `us test` | done |
 | 3 | Bytecode compiler and stack VM, `us run --vm`, `us compile`, `us test --vm` | done |
+| 4 | MIR and native toolchain | next |
+| 5 | WASM | partial — WASI targets work; JS bindings and `us build` pending |
+| 6 | Embedded profile — `no_std`, `no_heap`, static allocation | not started |
+| 7 | Self-hosting — rewriting the compiler in USGL | not started |
 
 Not yet built, in rough dependency order:
 
@@ -144,7 +152,8 @@ Not yet built, in rough dependency order:
 - **Marks / threads** — `spawn`, channels, and real `await`
 - **FFI / `extern`** — the C ABI the RFC calls mandatory
 - **Generics and traits** — `trait` / `impl` currently parse-error
-- **Embedded profile** — `no_std`, `no_heap`, static allocation
+- **JavaScript bindings** — the `us build --target wasm` glue module
 - **Self-hosting** — rewriting the compiler in USGL
 
-See [`rfc.md`](../rfc.md) §16, §30, §35, §44, and §69 for the full design.
+See [`rfc.md`](../rfc.md) §16, §27, §30, §32, §33, §35, §44, and §69 for the
+full design.
